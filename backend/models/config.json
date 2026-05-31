@@ -1,0 +1,14 @@
+{
+  "seq_len": 256,
+  "in_channels": 2,
+  "n_aux_features": 1,
+  "aux_feature_names": [
+    "log_ctx_duration_sec"
+  ],
+  "volume_mean": 0.32821786403656006,
+  "volume_std": 0.3472700715075002,
+  "success_threshold": 0.027079124003648758,
+  "default_threshold": 0.05,
+  "calibration_temperature": 4.0,
+  "model_arch": "BreathHoldPredictor.v2"
+}

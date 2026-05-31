@@ -1,0 +1,6 @@
+{
+  "seq_len": 256,
+  "in_channels": 2,
+  "volume_mean": 0.3110159933567047,
+  "volume_std": 0.34026646614174705
+}

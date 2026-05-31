@@ -1,0 +1,720 @@
+RDT FINAL — Calculation Methods and Formulas
+Date: 2026-05-15
+Scope: Current codebase behavior after the v2 ML rework
+       (dual-head model, weighted Huber, FFT analytics, quantile free-breathing,
+       centralized constants, CT-baseline duration filter)
+
+====================================================================
+0) Symbols used in formulas
+====================================================================
+
+- t_k          : time sample at index k (seconds)
+- v_k          : volume sample at index k (liters)
+- s_k          : balloon valve status sample at index k (integer, usually 0..5)
+- i, j         : hold indices
+- H_i          : i-th breath-hold plateau (status=4 contiguous segment)
+- V_i          : mean held volume of plateau H_i
+- V            : CT baseline volume for a patient (liters)
+- dev          : relative deviation fraction (unitless)
+- dev%         : relative deviation in percent
+- L            : fixed sequence length for model input (default 256)
+- T_ctx        : context-window duration for a pair (seconds)
+- D_min        : minimum hold duration to qualify as a CT baseline plateau (14.0 s)
+- p_safe       : model-predicted probability that the next hold is safe
+- T_temp       : Platt-style temperature for classifier calibration
+- t*           : calibrated decision threshold on dev_pred
+
+
+====================================================================
+1) Centralized constants
+====================================================================
+
+Used in:
+- backend/app/constants.py (single source of truth)
+- imported by backend/app/{analyze,dat_parser,inference}.py
+- imported by backend/training/{preprocess,train,train_free_breathing}.py
+
+Constants:
+- HOLD_STATUS                          = 4
+- STATUS_SCALE_DIV                     = 5.0   (status normalized to [0,1])
+- DEFAULT_SEQ_LEN                      = 256
+- DEFAULT_SAFETY_THRESHOLD             = 0.05  (5%)
+- MIN_CT_BASELINE_HOLD_DURATION_SEC    = 14.0  (CT baseline filter; see §4)
+- MIN_TX_HOLD_DURATION_SEC             = 1.0   (UI trend filter; see §15)
+
+If MIN_CT_BASELINE_HOLD_DURATION_SEC is changed, the model MUST be retrained
+because training labels (dev) depend on V.
+
+
+====================================================================
+2) File/session type classification
+====================================================================
+
+Used in:
+- backend/training/preprocess.py::classify_file
+- backend/app/analyze.py::classify_filename_lower
+
+Rules (unchanged):
+- treatment (tx): filename contains "tx" OR "trt"
+- sbrt file:     filename contains "sbrt"
+- ct baseline:   filename contains "ct" AND not tx AND not sbrt
+
+
+====================================================================
+3) DAT parsing
+====================================================================
+
+Used in:
+- backend/app/dat_parser.py::parse_dat_file
+- backend/app/dat_parser.py::parse_dat_text
+
+From each data line after HeaderEnd:
+- t = float(parts[0])
+- v = float(parts[1])
+- s = int(float(parts[2]))
+
+Output arrays:
+- times    = [t_0, t_1, ..., t_{N-1}]
+- volumes  = [v_0, v_1, ..., v_{N-1}]
+- statuses = [s_0, s_1, ..., s_{N-1}]
+
+
+====================================================================
+4) Hold segmentation and per-hold value
+====================================================================
+
+Used in:
+- backend/app/dat_parser.py::segment_holds
+
+Definition of a hold:
+- maximal contiguous run where status == HOLD_STATUS (=4)
+
+For each hold H_i with sample indices [a_i ... b_i]:
+- start time:           t_start_i = t_{a_i}
+- end time:             t_end_i   = t_{b_i}
+- duration:             d_i       = t_end_i - t_start_i
+- held volume mean:
+
+  V_i = (1 / n_i) * sum_{k=a_i}^{b_i} v_k     where n_i = b_i - a_i + 1
+
+
+====================================================================
+5) CT baseline calculation (duration-filtered mean of plateau means)
+====================================================================
+
+Used in:
+- backend/training/preprocess.py::build_patient_ct_baseline
+- backend/app/analyze.py::compute_ct_baseline_V
+- backend/app/analyze.py::compute_ct_baseline_V_with_meta
+
+Procedure:
+1. Parse all CT files for the patient (see §2).
+2. Segment all CT plateaus (see §4); call this set {V_1, ..., V_M}.
+3. Apply duration filter: keep only plateaus with d_i >= D_min (= 14.0 s).
+   Short status==4 segments are typically valve/control noise rather than
+   real CT acquisition holds.
+4. Let U = { V_i : d_i >= D_min }.
+
+5. Primary baseline:
+
+   V = (1 / |U|) * sum_{V_i in U} V_i
+
+6. Fallback: if |U| == 0, fall back to the mean over all CT plateaus
+   (so V is never undefined when some CT data exists). The fact that a
+   fallback was used is reported in `baseline_meta.fallback_used = true`.
+
+Diagnostic metadata returned alongside V:
+
+  baseline_meta = {
+      n_plateaus_total      : M,
+      n_plateaus_valid      : count of plateaus with finite mean,
+      n_plateaus_used       : |U|  (or M if fallback),
+      min_duration_filter_sec : D_min,
+      fallback_used         : bool
+  }
+
+Both training (preprocess) and runtime (analyze) MUST use the same D_min.
+This is the single most important consistency invariant in the project.
+
+
+====================================================================
+6) Context window used for next-hold prediction
+====================================================================
+
+Used in:
+- backend/app/dat_parser.py::extract_gap_context_features
+- backend/app/analyze.py::extract_context_arrays
+
+For consecutive holds (H_i, H_{i+1}):
+- context start index: c0 = end_idx(H_i) + 1
+- context end index:   c1 = start_idx(H_{i+1}) - 1
+
+Context arrays:
+- t_ctx = [t_{c0} ... t_{c1}]
+- v_ctx = [v_{c0} ... v_{c1}]
+- s_ctx = [s_{c0} ... s_{c1}]
+
+Context duration (also used as auxiliary feature; see §9):
+
+  T_ctx = t_{c1} - t_{c0}
+
+This free-breathing interval is the model input source.
+
+
+====================================================================
+7) Resampling and feature construction (training + inference)
+====================================================================
+
+Used in:
+- backend/app/dat_parser.py::extract_gap_context_features (training preprocessing)
+- backend/app/inference.py::predict_from_context_detailed (runtime)
+
+Given context duration [t0, t1] and sequence length L = 256:
+
+- target grid:
+
+  tau_r = t0 + r * (t1 - t0)/(L-1),  r = 0..L-1
+
+- resampled volume:
+
+  v*_r = interp(tau_r; t_ctx, v_ctx)
+
+- resampled status (numeric interpolation + round + clip + scale):
+
+  s~_r     = interp(tau_r; t_ctx, s_ctx)
+  s^_r     = round(s~_r)
+  sclip_r  = clip(s^_r, 0, 5)
+  sscaled_r = sclip_r / STATUS_SCALE_DIV       (= sclip_r / 5)
+
+- feature vector at r:
+
+  x_r = [v*_r, sscaled_r]
+
+- feature tensor per example:
+
+  X in R^{L x 2}
+
+Auxiliary scalar features (see §9):
+
+  x_aux = [ log1p( T_ctx ) ]    (n_aux_features = 1)
+
+
+====================================================================
+8) Training target and labels
+====================================================================
+
+Used in:
+- backend/training/preprocess.py::extract_examples_for_tx_file
+
+For each pair (H_i -> H_{i+1}) with patient baseline V:
+
+Relative deviation fraction:
+
+  dev = |V_{i+1} - V| / (|V| + 1e-12)
+
+Binary success label:
+
+  y = 1 if dev <= DEFAULT_SAFETY_THRESHOLD (= 0.05) else 0
+
+Stored arrays per patient .npz:
+- X                : shape (N_examples, L, 2)
+- y                : shape (N_examples,)        — safety label
+- dev              : shape (N_examples,)        — regression target
+- ctx_duration_sec : shape (N_examples,)        — T_ctx per pair
+
+
+====================================================================
+9) Model architecture (BreathHoldPredictor.v2)
+====================================================================
+
+Used in:
+- backend/app/model.py
+
+Building blocks:
+- _SEBlock(channels, reduction=8):
+    z = GAP(x)
+    z = ReLU( W1 z )
+    z = Sigmoid( W2 z )
+    out = x * z                         (channel-wise gate)
+
+- _ResBlock1D(in_ch, out_ch):
+    y = BN( Conv1D_k=5( x ) )
+    y = ReLU(y)
+    y = BN( Conv1D_k=5( y ) )
+    y = SEBlock(y)
+    s = (Conv1D_k=1(x)) if in_ch != out_ch else x
+    out = ReLU(y + s)
+
+Full network forward pass (input X transposed to (B, 2, L)):
+
+  z = Stem(X)                   (1x1 conv -> 32 channels)
+  z = ResBlock1D(32 -> 64)(z)
+  z = MaxPool1D(z, 2)
+  z = ResBlock1D(64 -> 128)(z)
+  z = MaxPool1D(z, 2)
+  z = ResBlock1D(128 -> 128)(z)
+  z = GlobalAvgPool1D(z)        in R^{B x 128}
+
+If aux features present (n_aux_features > 0):
+
+  z = concat( z, x_aux )        in R^{B x (128 + n_aux)}
+
+Shared head:
+
+  h = ReLU( BN( Linear(z) ) )   in R^{B x 64}
+
+Two output heads:
+
+  raw_dev    = Linear(h)             -> R^{B x 1}
+  dev_pred   = Softplus(raw_dev)     -> non-negative
+  safe_logit = Linear(h)             -> R^{B x 1}
+
+Return value: NamedTuple BreathHoldPrediction(dev=dev_pred, safe_logit=safe_logit).
+
+
+====================================================================
+10) Input normalization
+====================================================================
+
+Used in:
+- backend/training/train.py
+- backend/training/dataset.py
+- backend/app/inference.py
+
+Training-set volume normalization stats (computed once on the training split):
+
+  mu_v    = mean(   X_train[:,:,0] )
+  sigma_v = std (   X_train[:,:,0] ) + 1e-12
+
+Normalized volume channel:
+
+  vnorm = (v - mu_v) / sigma_v
+
+Status channel remains scaled to [0,1] (see §7).
+
+Model input order to network:
+- from (L, 2) to (2, L)  (channels-first 1D Conv)
+
+Aux normalization:
+- T_ctx is passed through log1p in §7. No further per-feature standardization
+  is applied (training and inference use the same closed-form transform).
+
+
+====================================================================
+11) Data augmentation during training
+====================================================================
+
+Used in:
+- backend/training/dataset.py::_augment
+
+For training (NOT validation/test), each sample receives label-preserving
+augmentations applied to the volume channel only:
+
+- Volume scaling:    v <- v * (1 + epsilon_s),         epsilon_s ~ U(-0.02, 0.02)
+- Volume jitter:     v <- v + epsilon_j(sigma_jit),    epsilon_j ~ N(0, sigma_jit)
+- Time shift:        v <- roll(v, k)                   k ~ U{-8, ..., +8} samples
+
+Augmentation never modifies the label dev, only the input waveform, so it
+behaves as input-space regularization.
+
+
+====================================================================
+12) Loss functions
+====================================================================
+
+Used in:
+- backend/training/train.py
+
+(a) Regression head — WeightedHuberLoss:
+
+Per-sample weight w(dev_true) is larger:
+- near the safety boundary (where small mis-prediction flips decision):
+    w_band = 1 + alpha_band * exp( - (dev_true - 0.05)^2 / (2 * sigma_band^2) )
+- in the low-deviation region (where the old model was historically biased high):
+    w_low  = 1 + alpha_low * I(dev_true <= 0.05)
+
+  w_final = w_band * w_low
+
+  L_reg = mean(  w_final  *  SmoothL1( dev_pred, dev_true; beta=0.05 )  )
+
+Defaults: alpha_band = 2.0, sigma_band = 0.02, alpha_low = 1.0.
+
+(b) Classification head — BCEWithLogitsLoss:
+
+  L_cls = BCEWithLogitsLoss( safe_logit, y )
+
+(c) Joint training loss:
+
+  L = L_reg + lambda_cls * L_cls            (lambda_cls = 0.3 by default)
+
+
+====================================================================
+13) Optimization and schedule
+====================================================================
+
+Used in:
+- backend/training/train.py
+
+- Optimizer: AdamW (lr default 1e-3, weight_decay 1e-4)
+- LR scheduler: CosineAnnealingLR(T_max = epochs)
+- Gradient clipping: max_norm = 1.0
+- Batch size: 32 (default)
+- Mixed precision: not used (data is tiny)
+
+Early stopping:
+- patience: configurable (default 8)
+- warmup_epochs: do not allow early stop before this epoch index
+- selection criterion (`select_by`):
+    val_mae      : minimize validation MAE on dev_pred
+    val_combined : score = unsafe_rate * 1000 + val_mae   (prefer safety, break ties by MAE)
+    train_only   : pick the last training epoch (used when val split is degenerate)
+- Tie-break / fallback: if no "best" state is found by score_fn, use the
+  final-epoch state and proceed with calibration on it.
+
+
+====================================================================
+14) Probability calibration and decision threshold
+====================================================================
+
+Used in:
+- backend/training/train.py::calibrate_probability_temperature
+- backend/app/inference.py
+
+Validation metrics (computed at the saved default safety threshold 0.05):
+- true_success         = (dev_true <= 0.05)
+- pred_success_default = (dev_pred <= 0.05)
+
+Unsafe operation rate (validation):
+
+  unsafe_rate = mean(  pred_success_default  AND  NOT true_success  )
+
+MAE of deviation (fraction):
+
+  mae_dev = mean( |dev_pred - dev_true| )
+
+(a) Decision threshold calibration on dev_pred (regression-side gate):
+- candidates = {0.05}  U  {all dev_pred values on validation}
+- pass 1: choose t maximizing recall_safe under unsafe_rate <= 0.05
+- pass 2 fallback: minimum unsafe_rate, then maximum recall_safe
+- final clamp:
+
+   t* = clip(t, 0.01, 0.20)
+
+Saved in config as `success_threshold`.
+
+(b) Platt-style temperature calibration on safe_logit (classifier-side):
+- Find T_temp in a small grid that minimizes negative log-likelihood of
+
+   p_safe = Sigmoid( safe_logit / T_temp )
+
+  against the binary validation labels y.
+- Saved in config as `calibration_temperature`.
+
+If config omits one or both, runtime defaults are:
+- success_threshold       = DEFAULT_SAFETY_THRESHOLD (0.05)
+- calibration_temperature = 1.0
+
+
+====================================================================
+15) Saved model artifacts
+====================================================================
+
+Files written by training:
+- backend/models/model.pt
+- backend/models/config.json
+
+config.json fields:
+- seq_len                  : L (= 256)
+- in_channels              : 2 (volume, status)
+- n_aux_features           : number of scalar aux inputs (currently 1)
+- aux_feature_names        : e.g. ["log_ctx_duration_sec"]
+- volume_mean              : mu_v
+- volume_std               : sigma_v
+- success_threshold        : t* (calibrated decision threshold on dev_pred)
+- default_threshold        : 0.05 (UI/legacy default)
+- calibration_temperature  : T_temp
+- model_arch               : "BreathHoldPredictor.v2"
+
+
+====================================================================
+16) Runtime prediction calculation
+====================================================================
+
+Used in:
+- backend/app/inference.py::predict_from_context_detailed
+
+Steps:
+1. Sort context by time.
+2. Resample to length L.
+3. Normalize volume with (mu_v, sigma_v) from config.
+4. Build x_aux = [log1p(T_ctx)] if n_aux_features > 0.
+5. Forward pass:
+
+   (dev_pred, safe_logit) = model(X, x_aux)
+
+   Backward compatibility: if the model returns a single tensor, treat it as
+   dev_pred and synthesize a heuristic safe_logit from dev_pred (see step 7).
+
+6. Convert deviation to percent:
+
+   predicted_deviation_percent = 100 * dev_pred
+
+7. Probability of success:
+
+   p_safe = Sigmoid(  safe_logit / T_temp  )                 (classifier head)
+   p_safe_heuristic = 1 / (1 + exp((dev_pred - 0.05)/0.01))  (legacy fallback)
+
+8. Success decision (regression-side, primary gate used by UI):
+
+   predicted_success = (dev_pred <= success_threshold)
+
+
+====================================================================
+17) Runtime analysis formulas (API /analyze)
+====================================================================
+
+Used in:
+- backend/app/analyze.py
+
+For each TX one-ahead pair (H_i, H_{i+1}):
+
+Actual:
+
+  actual_err          = |V_{i+1} - V| / |V|
+  actual_error_pct    = 100 * actual_err
+  actual_success      = (actual_err <= 0.05)
+
+Predicted (from inference §16):
+  predicted_error_pct
+  predicted_success
+  prob_success
+  context_t_start, context_t_end, gap_duration_sec (free-breathing window times)
+
+Unsafe predicted operation flag per pair:
+
+  unsafe_flag = (predicted_success == True) AND (actual_success == False)
+
+Patient summary aggregates over predicted pairs:
+- mean_actual_error              = 100 * mean(actual_err)
+- median_actual_error            = 100 * median(actual_err)
+- mean_predicted_error           = mean(predicted_error_pct)
+- median_predicted_error         = median(predicted_error_pct)
+- mean_abs_prediction_error      = mean( |predicted_error_pct - actual_error_pct| )
+- prediction_bias                = mean(  predicted_error_pct - actual_error_pct  )
+- unsafe_predicted_operation_rate= mean(unsafe_flag)
+- n_predicted_pairs              = number of pairs with a model prediction
+
+Baseline metadata `baseline_meta` is also returned (see §5).
+
+
+====================================================================
+18) Free-breathing predictor (quantile gradient boosting)
+====================================================================
+
+Used in:
+- backend/app/free_breathing_features.py
+- backend/app/free_breathing_inference.py
+- backend/training/train_free_breathing.py
+
+Goal:
+- Given the last free-breathing window (between holds), predict statistics
+  of the NEXT free-breathing window: mean, std, and a [p10, p90] interval
+  for the mean.
+
+(a) Window features (per fixed-length window of W seconds, default 12.0 s):
+
+Computed in free_breathing_features.compute_window_features:
+- mean, std
+- amp     = max - min
+- slope   from linear regression
+- median, iqr
+- skewness, kurtosis
+- zero_crossing_rate (on centered signal)
+- energy  = sum(v^2) / n
+- dominant_freq_hz (FFT peak, excluding DC)
+- spectral_entropy
+- acf_lag1 (autocorrelation at lag 1)
+- n_samples
+- window_sec
+
+(b) Sliding-window training rows:
+
+For each free-breathing trace within a session (status != 4):
+- Slide windows of length W with stride S (default S = 4.0 s).
+- For each consecutive pair of windows (W_t, W_{t+1}):
+    features = compute_window_features(W_t)
+    target_mean = mean(samples in W_{t+1})
+    target_std  = std (samples in W_{t+1})
+
+(c) Three quantile models:
+
+For target = mean of next window, fit:
+- model_q10 : GradientBoostingRegressor(loss="quantile", alpha=0.10)
+- model_q50 : GradientBoostingRegressor(loss="quantile", alpha=0.50)
+- model_q90 : GradientBoostingRegressor(loss="quantile", alpha=0.90)
+
+A separate scalar regressor predicts std of next window (point estimate).
+
+(d) Inference:
+
+- predicted_mean      = model_q50(features)
+- predicted_mean_p10  = model_q10(features)
+- predicted_mean_p90  = model_q90(features)
+- predicted_std       = model_std(features)
+
+Coverage of the [p10, p90] band on a held-out test split is reported during
+training and stored alongside the model bundle.
+
+
+====================================================================
+19) Frontend acceptance band and deviation trend formulas
+====================================================================
+
+Used in:
+- frontend/src/components/SessionAnalyzer.jsx
+
+Safety threshold from UI state:
+- safetyThresholdPct (default 5)
+- thresholdFrac = safetyThresholdPct / 100
+
+Acceptance band around baseline V:
+
+  lowBand  = V * (1 - thresholdFrac)
+  highBand = V * (1 + thresholdFrac)
+
+In-band decision for a hold value H:
+
+  inBand = |H - V| / |V| <= thresholdFrac
+
+Deviation trend point for hold p:
+
+  deviation_pct = 100 * |held_volume_p - V| / |V|
+
+Trend line (linear regression on plateau index x and deviation y):
+- slope m, intercept b
+- line: y = m * x + b
+- R^2 shown in legend
+
+Trend-chart-only hold filter (UI visual cleanup):
+- keep hold in trend charts if duration_i >= MIN_TX_HOLD_DURATION_SEC (= 1.0 s)
+- This filter is UI-only and does NOT affect backend baseline/training.
+
+
+====================================================================
+20) Breathing rate metrics
+====================================================================
+
+There are now TWO different BPM metrics in the system:
+
+(a) Hold-gap cadence BPM (UI, frontend):
+
+Used in:
+- frontend/src/components/SessionAnalyzer.jsx
+
+  gap_i = t_start_{i+1} - t_end_i
+  BPM_i = 60 / gap_i              if gap_i > 0
+
+This is hold-to-hold cadence — NOT a physiological respiratory rate.
+It is included for diagnostic continuity with the legacy UI.
+
+(b) True respiratory BPM (backend analytics):
+
+Used in:
+- backend/app/analytics.py::estimate_respiratory_bpm_from_trace
+- backend/app/analytics.py::compute_session_analytics
+- API endpoint: GET /analytics/session/{patient_id}/{session_type}/{session_index}
+
+Procedure:
+1. Take the raw (times, volumes, balloon_status) trace.
+2. Mask out samples where status == HOLD_STATUS (i.e. only free-breathing).
+3. Resample uniformly with dt = median positive sample interval.
+4. Center the signal (subtract mean).
+5. Compute |FFT(centered)|.
+6. Restrict frequencies to BPM in [4, 60] (the plausible respiratory band).
+7. Take the peak frequency f_peak in that band and return BPM = 60 * f_peak.
+
+This is the metric reported as `respiratory_bpm_fft` in the Session Analytics
+panel and is the correct number to interpret as breathing rate.
+
+
+====================================================================
+21) Session analytics endpoint
+====================================================================
+
+Used in:
+- backend/app/analytics.py::compute_session_analytics
+- backend/app/main.py  GET /analytics/session/{patient_id}/{session_type}/{session_index}
+
+Returned fields:
+- respiratory_bpm_fft           : §20(b)
+- hold_gap_cadence_bpm_mean     : mean over (60 / gap_i)
+- hold_gap_cadence_bpm_median   : median over (60 / gap_i)
+- held_volume_cv_percent        : 100 * std(V_i, ddof=1) / mean(V_i)
+- hold_duration_p25/p50/p75     : percentiles of duration d_i
+- n_plateaus, n_gaps
+
+
+====================================================================
+22) Patient calibration endpoint
+====================================================================
+
+Used in:
+- backend/app/analytics.py::compute_patient_calibration
+- backend/app/main.py  GET /analytics/calibration/{patient_id}
+
+For all (prob_success, actual_success) rows across the patient's TX sessions:
+
+(a) Reliability bins:
+- 10 equal-width bins over [0, 1]
+- per bin report: bin_low, bin_high, n, mean_predicted_prob, empirical_success_rate
+
+(b) Brier score:
+
+  Brier = mean( (p - 1{actual_success})^2 )
+
+(c) Expected Calibration Error (ECE):
+
+  ECE = sum_b ( |B_b| / N ) * | mean_predicted_prob_b - empirical_success_rate_b |
+
+  where B_b is the set of rows falling in bin b, and N = total rows.
+
+
+====================================================================
+23) Stats endpoint formulas
+====================================================================
+
+Used in:
+- backend/app/main.py::session_stats
+
+For arrays a_1..a_n:
+- mean   = (1/n) sum a_i
+- sample std:
+
+  std = sqrt( (1/(n-1)) * sum (a_i - mean)^2 )   for n > 1, else 0
+
+- median = middle value (or average of two middle values)
+- min, max as usual
+
+Applied to:
+- held volumes
+- hold durations
+- inter-hold gaps
+
+
+====================================================================
+24) Practical interpretation notes
+====================================================================
+
+- CT baseline V is the duration-filtered mean of CT plateau means.
+  If a patient has no plateau >= 14 s, the system falls back to the unfiltered
+  mean and reports `baseline_meta.fallback_used = true`.
+- Next-hold prediction always uses the free-breathing context between holds.
+- Two parallel safety signals are produced by the model:
+    1) dev_pred  (regression head)  -> primary gate via `success_threshold`
+    2) prob_success (classifier head, temperature-calibrated) -> shown to users
+- Free-breathing predictions are quantile-based; p10/p90 form a calibrated
+  uncertainty band around the median forecast for the next window's mean.
+- "Hold-gap cadence" and "true respiratory BPM" are distinct numbers.
+  Use `respiratory_bpm_fft` from /analytics/session for the physiological rate.
+
+End of document.

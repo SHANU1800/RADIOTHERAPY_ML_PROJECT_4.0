@@ -1,0 +1,30 @@
+{
+  "seq_len": 256,
+  "patients": [
+    {
+      "pid": "7132024",
+      "n_examples": 190,
+      "n_pos": 10
+    },
+    {
+      "pid": "2582024",
+      "n_examples": 546,
+      "n_pos": 294
+    },
+    {
+      "pid": "5482024",
+      "n_examples": 370,
+      "n_pos": 200
+    },
+    {
+      "pid": "9602024",
+      "n_examples": 89,
+      "n_pos": 32
+    },
+    {
+      "pid": "7612024",
+      "n_examples": 105,
+      "n_pos": 9
+    }
+  ]
+}
